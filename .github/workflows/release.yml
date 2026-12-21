@@ -21,7 +21,9 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # Intel runners: GitHub's Apple silicon runners have left two builds in the queue for 15 minutes and dropped them
+    # ("not acquired by Runner of type hosted"); the universal app is built on either.
+    runs-on: macos-15-intel
     steps:
       - name: The version
         run: |
