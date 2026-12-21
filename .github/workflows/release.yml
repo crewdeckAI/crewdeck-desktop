@@ -1,8 +1,10 @@
 # Builds the Crewdeck desktop app and publishes it as a release of this repository, which the app's updater reads.
 # The source is the private repository jigyar2001/crewdeck (its folder desktop/), fetched with the read-only deploy
-# key SOURCE_DEPLOY_KEY at the tag desktop-v<version>. The update bundle is signed with the updater key
-# TAURI_SIGNING_PRIVATE_KEY; its public half is built into the app. Run it with "Run workflow" (the version),
-# or push a tag v<version> here.
+# key SOURCE_DEPLOY_KEY at the tag desktop-v<version>; the version is written into the source before the build (the
+# source keeps 0.0.0). The update bundle is signed with the updater key TAURI_SIGNING_PRIVATE_KEY; its public half
+# is built into the app. A tag v<version> here starts it: the source repository's own workflow pushes one after every
+# merge that changes desktop/, and `make desktop-release` there does it by hand. "Run workflow" with a version builds
+# the source tag again.
 name: release
 
 on:
@@ -38,8 +40,22 @@ jobs:
           git clone --quiet --depth 1 --branch "desktop-v$VERSION" --filter=blob:none --sparse git@github.com:jigyar2001/crewdeck.git src
           cd src && git sparse-checkout set desktop
           rm -f ~/.ssh/source
-          C=$(sed -n 's/.*"version": "\([^"]*\)".*/\1/p' desktop/src-tauri/tauri.conf.json | head -1)
-          [ "$C" = "$VERSION" ] || { echo "tauri.conf.json says $C, the tag says $VERSION"; exit 1; }
+      - name: The version written into the source
+        run: |
+          set -euo pipefail
+          cd src/desktop
+          python3 - "$VERSION" <<'PY'
+          import json, re, sys
+          v = sys.argv[1]
+          for p in ("src-tauri/tauri.conf.json", "package.json"):
+              c = json.load(open(p)); c["version"] = v
+              json.dump(c, open(p, "w"), indent=2); open(p, "a").write("\n")
+          p = "src-tauri/Cargo.toml"; s = open(p).read()
+          s2 = re.sub(r'^version = "[^"]*"', f'version = "{v}"', s, count=1, flags=re.M)
+          assert s2 != s or f'version = "{v}"' in s, "Cargo.toml has no version line"
+          open(p, "w").write(s2)
+          PY
+          grep -n '"version"' src-tauri/tauri.conf.json package.json; grep -n '^version' src-tauri/Cargo.toml
       - uses: actions/setup-node@v4
         with:
           node-version: 22

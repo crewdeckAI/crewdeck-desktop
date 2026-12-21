@@ -14,4 +14,4 @@ The app keeps you signed in, shows the unread count on its dock icon and updates
 
 ## Releases
 
-A release is built by the workflow of this repository from the private source at the tag `desktop-v<version>`: "Actions → release → Run workflow" with the version. The update bundle is signed with the updater key; the app accepts updates from no other key.
+A release is made by itself: every merge into the source's `main` that changes the app pushes a tag here, and the workflow of this repository builds that version of the private source and publishes it. The update bundle is signed with the updater key; the app accepts updates from no other key.
