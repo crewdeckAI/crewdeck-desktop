@@ -1,37 +1,69 @@
-# Builds the Crewdeck desktop app and publishes it as a release of this repository, which the app's updater reads.
-# The source is the private repository crewdeckAI/crewdeck (its folder desktop/), fetched with the read-only deploy
-# key SOURCE_DEPLOY_KEY at the tag desktop-v<version>; the version is written into the source before the build (the
-# source keeps 0.0.0). The update bundle is signed with the updater key TAURI_SIGNING_PRIVATE_KEY; its public half
-# is built into the app. A tag v<version> here starts it: the source repository's own workflow pushes one after every
-# merge that changes desktop/, and `make desktop-release` there does it by hand. "Run workflow" with a version builds
-# the source tag again.
+# Builds the Crewdeck desktop app for macOS, Windows and Linux and publishes it as a release of this repository,
+# which the app's updater reads.
+# The source is the private repository crewdeckAI/crewdeck (its folder desktop/), fetched in each job with the
+# read-only deploy key SOURCE_DEPLOY_KEY at the tag desktop-v<version>; the version is written into the source before
+# the build (the source keeps 0.0.0). Nothing of the source is kept: a job uploads only what it built. The update
+# bundle of each system is signed with the updater key TAURI_SIGNING_PRIVATE_KEY; its public half is built into the
+# app. Nothing is signed with a system's own certificate yet (a test period): macOS and Windows warn before the first
+# start, and the install page says what to press.
+# A tag v<version> here starts it: the source repository's own workflow pushes one after every merge that changes
+# desktop/, and `make desktop-release` there does it by hand. "Run workflow" with a version builds the source tag
+# again; with a source ref and "publish" off it builds that ref and publishes nothing — the files stay with the run
+# for three days — which is how a change of the build is tried before a release every installed app would take.
 name: release
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "The version to build and publish, as in desktop/src-tauri/tauri.conf.json (for example 0.1.1)"
+        description: "The version to build, as in desktop/src-tauri/tauri.conf.json (for example 0.1.7)"
         required: true
+      ref:
+        description: "The source's branch or tag to build; empty for the tag desktop-v<version>"
+        required: false
+        default: ""
+      publish:
+        description: "Publish the release (off: build only, the files stay with this run)"
+        type: boolean
+        default: true
   push:
     tags: ["v*"]
 
 permissions:
   contents: write
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
-    # Intel runners: GitHub's Apple silicon runners have left two builds in the queue for 15 minutes and dropped them
-    # ("not acquired by Runner of type hosted"); the universal app is built on either.
-    runs-on: macos-15-intel
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Intel runners: GitHub's Apple silicon runners have left two builds in the queue for 15 minutes and dropped
+          # them ("not acquired by Runner of type hosted"); the universal app is built on either.
+          - name: macos
+            os: macos-15-intel
+          - name: windows
+            os: windows-latest
+          # the oldest Ubuntu GitHub runs: an AppImage starts on systems as old as the one it was built on
+          - name: linux
+            os: ubuntu-22.04
+    runs-on: ${{ matrix.os }}
     steps:
-      - name: The version
+      - name: The version and the source's ref
         run: |
           V="${{ github.event.inputs.version }}"
           [ -n "$V" ] || V="${GITHUB_REF_NAME#v}"
+          R="${{ github.event.inputs.ref }}"
+          [ -n "$R" ] || R="desktop-v$V"
           echo "VERSION=$V" >> "$GITHUB_ENV"
-          echo "building $V"
-      - name: The source, at its tag
+          echo "SOURCE_REF=$R" >> "$GITHUB_ENV"
+          echo "building $V from $R"
+      - name: The source, at its ref
         run: |
           set -euo pipefail
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
@@ -39,43 +71,72 @@ jobs:
           chmod 600 ~/.ssh/source
           ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
           export GIT_SSH_COMMAND="ssh -i ~/.ssh/source -o IdentitiesOnly=yes"
-          git clone --quiet --depth 1 --branch "desktop-v$VERSION" --filter=blob:none --sparse git@github.com:crewdeckAI/crewdeck.git src
+          git clone --quiet --depth 1 --branch "$SOURCE_REF" --filter=blob:none --sparse git@github.com:crewdeckAI/crewdeck.git src
           cd src && git sparse-checkout set desktop
           rm -f ~/.ssh/source
-      - name: The version written into the source
-        run: |
-          set -euo pipefail
-          cd src/desktop
-          python3 - "$VERSION" <<'PY'
-          import json, re, sys
-          v = sys.argv[1]
-          for p in ("src-tauri/tauri.conf.json", "package.json"):
-              c = json.load(open(p)); c["version"] = v
-              json.dump(c, open(p, "w"), indent=2); open(p, "a").write("\n")
-          p = "src-tauri/Cargo.toml"; s = open(p).read()
-          s2 = re.sub(r'^version = "[^"]*"', f'version = "{v}"', s, count=1, flags=re.M)
-          assert s2 != s or f'version = "{v}"' in s, "Cargo.toml has no version line"
-          open(p, "w").write(s2)
-          PY
-          grep -n '"version"' src-tauri/tauri.conf.json package.json; grep -n '^version' src-tauri/Cargo.toml
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: The version written into the source
+        working-directory: src/desktop
+        run: |
+          set -euo pipefail
+          node - "$VERSION" <<'JS'
+          const fs = require("fs");
+          const v = process.argv[2];
+          for (const p of ["src-tauri/tauri.conf.json", "package.json"]) {
+            const c = JSON.parse(fs.readFileSync(p, "utf8"));
+            c.version = v;
+            fs.writeFileSync(p, JSON.stringify(c, null, 2) + "\n");
+          }
+          const p = "src-tauri/Cargo.toml";
+          const s = fs.readFileSync(p, "utf8");
+          const s2 = s.replace(/^version = "[^"]*"/m, `version = "${v}"`);
+          if (s2 === s && !s.includes(`version = "${v}"`)) throw new Error("Cargo.toml has no version line");
+          fs.writeFileSync(p, s2);
+          JS
+          grep -n '"version"' src-tauri/tauri.conf.json package.json; grep -n '^version' src-tauri/Cargo.toml
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: ${{ matrix.name == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src/desktop/src-tauri
+      - name: What a Linux build needs (the system WebView and what an AppImage is made with)
+        if: matrix.name == 'linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev patchelf file
       - run: npm ci --no-audit --no-fund
         working-directory: src/desktop
-      - name: Build (one app for Apple silicon and Intel)
-        run: npx tauri build --target universal-apple-darwin --bundles app
+
+      - name: Build for macOS (one app for Apple silicon and Intel)
+        if: matrix.name == 'macos'
         working-directory: src/desktop
+        run: npx tauri build --target universal-apple-darwin --bundles app
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
-      - name: The disk image, the update bundle and latest.json
+      - name: Build for Windows (an installer for one person, no administrator)
+        if: matrix.name == 'windows'
+        working-directory: src/desktop
+        run: npx tauri build --bundles nsis
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+      - name: Build for Linux (an AppImage, which updates itself, and a .deb)
+        if: matrix.name == 'linux'
+        working-directory: src/desktop
+        run: npx tauri build --bundles appimage,deb
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+
+      # What a job hands on: the files people download, the update bundle with its signature, and its part of
+      # latest.json — the systems this build updates, each with the bundle's address and signature.
+      - name: The files of macOS
+        if: matrix.name == 'macos'
         run: |
           set -euo pipefail
           B=src/desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos
@@ -83,28 +144,98 @@ jobs:
           hdiutil create -quiet -volname Crewdeck -srcfolder "$B/Crewdeck.app" -ov -format UDZO "out/Crewdeck_${VERSION}.dmg"
           cp "$B/Crewdeck.app.tar.gz" "out/Crewdeck_${VERSION}.app.tar.gz"
           cp "$B/Crewdeck.app.tar.gz.sig" "out/Crewdeck_${VERSION}.app.tar.gz.sig"
-          SIG=$(cat "out/Crewdeck_${VERSION}.app.tar.gz.sig")
-          URL="https://github.com/${{ github.repository }}/releases/download/v${VERSION}/Crewdeck_${VERSION}.app.tar.gz"
-          DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          cat > out/latest.json <<JSON
-          {
-            "version": "${VERSION}",
-            "notes": "Crewdeck ${VERSION}",
-            "pub_date": "${DATE}",
-            "platforms": {
-              "darwin-aarch64": { "signature": "${SIG}", "url": "${URL}" },
-              "darwin-x86_64": { "signature": "${SIG}", "url": "${URL}" }
-            }
+          echo "UPDATE_FILE=Crewdeck_${VERSION}.app.tar.gz" >> "$GITHUB_ENV"
+          echo "UPDATE_SYSTEMS=darwin-aarch64 darwin-x86_64" >> "$GITHUB_ENV"
+      - name: The files of Windows
+        if: matrix.name == 'windows'
+        run: |
+          set -euo pipefail
+          B=src/desktop/src-tauri/target/release/bundle/nsis
+          ls -la "$B"
+          mkdir -p out
+          cp "$B/Crewdeck_${VERSION}_x64-setup.exe" "out/Crewdeck_${VERSION}_x64-setup.exe"
+          cp "$B/Crewdeck_${VERSION}_x64-setup.exe.sig" "out/Crewdeck_${VERSION}_x64-setup.exe.sig"
+          echo "UPDATE_FILE=Crewdeck_${VERSION}_x64-setup.exe" >> "$GITHUB_ENV"
+          echo "UPDATE_SYSTEMS=windows-x86_64" >> "$GITHUB_ENV"
+      - name: The files of Linux
+        if: matrix.name == 'linux'
+        run: |
+          set -euo pipefail
+          B=src/desktop/src-tauri/target/release/bundle
+          ls -la "$B/appimage" "$B/deb"
+          mkdir -p out
+          cp "$B/appimage/Crewdeck_${VERSION}_amd64.AppImage" "out/Crewdeck_${VERSION}_amd64.AppImage"
+          cp "$B/appimage/Crewdeck_${VERSION}_amd64.AppImage.sig" "out/Crewdeck_${VERSION}_amd64.AppImage.sig"
+          cp "$B/deb/Crewdeck_${VERSION}_amd64.deb" "out/Crewdeck_${VERSION}_amd64.deb"
+          echo "UPDATE_FILE=Crewdeck_${VERSION}_amd64.AppImage" >> "$GITHUB_ENV"
+          echo "UPDATE_SYSTEMS=linux-x86_64" >> "$GITHUB_ENV"
+      - name: This build's part of latest.json
+        run: |
+          set -euo pipefail
+          node - <<'JS'
+          const fs = require("fs");
+          const { VERSION, UPDATE_FILE, UPDATE_SYSTEMS, GITHUB_REPOSITORY } = process.env;
+          const signature = fs.readFileSync(`out/${UPDATE_FILE}.sig`, "utf8").trim();
+          const url = `https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${UPDATE_FILE}`;
+          const part = {};
+          for (const system of UPDATE_SYSTEMS.split(" ")) part[system] = { signature, url };
+          fs.writeFileSync(`out/platforms-${UPDATE_SYSTEMS.split(" ")[0]}.json`, JSON.stringify(part, null, 2) + "\n");
+          console.log(part);
+          JS
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: out-${{ matrix.name }}
+          path: out/
+          retention-days: 3
+          if-no-files-found: error
+
+  # One release with every system's files and one latest.json that names them all. It is made only when every build
+  # succeeded: an installed app must never be offered a version that is not there for its system.
+  publish:
+    needs: build
+    if: ${{ github.event_name == 'push' || inputs.publish }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: The version
+        run: |
+          V="${{ github.event.inputs.version }}"
+          [ -n "$V" ] || V="${GITHUB_REF_NAME#v}"
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: out-*
+          path: out
+          merge-multiple: true
+      - name: latest.json
+        run: |
+          set -euo pipefail
+          node - <<'JS'
+          const fs = require("fs");
+          const platforms = {};
+          for (const f of fs.readdirSync("out").filter((x) => /^platforms-.*\.json$/.test(x)).sort()) {
+            Object.assign(platforms, JSON.parse(fs.readFileSync(`out/${f}`, "utf8")));
+            fs.unlinkSync(`out/${f}`);
           }
-          JSON
-          cat out/latest.json
+          for (const system of ["darwin-aarch64", "darwin-x86_64", "windows-x86_64", "linux-x86_64"]) {
+            if (!platforms[system]) throw new Error(`no build for ${system}`);
+          }
+          const v = process.env.VERSION;
+          const feed = { version: v, notes: `Crewdeck ${v}`, pub_date: new Date().toISOString().replace(/\.\d+Z$/, "Z"), platforms };
+          fs.writeFileSync("out/latest.json", JSON.stringify(feed, null, 2) + "\n");
+          console.log(JSON.stringify(feed, null, 2));
+          JS
+          ls -la out
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ env.VERSION }}
           name: Crewdeck ${{ env.VERSION }}
-          body: "The Crewdeck desktop app, version ${{ env.VERSION }}, for Apple silicon and Intel Macs. Download Crewdeck_${{ env.VERSION }}.dmg; the app updates itself from here afterwards. How to install: see the README."
-          files: |
-            out/Crewdeck_${{ env.VERSION }}.dmg
-            out/Crewdeck_${{ env.VERSION }}.app.tar.gz
-            out/Crewdeck_${{ env.VERSION }}.app.tar.gz.sig
-            out/latest.json
+          body: |
+            The Crewdeck desktop app, version ${{ env.VERSION }}.
+
+            - **macOS** (Apple silicon and Intel): `Crewdeck_${{ env.VERSION }}.dmg`
+            - **Windows** (64-bit): `Crewdeck_${{ env.VERSION }}_x64-setup.exe`
+            - **Linux** (64-bit): `Crewdeck_${{ env.VERSION }}_amd64.AppImage`, or `Crewdeck_${{ env.VERSION }}_amd64.deb` for Debian and Ubuntu
+
+            The app updates itself from here afterwards (on Linux: the AppImage). How to install, and what to press when the system says it does not know the developer: see the README.
+          files: out/*
