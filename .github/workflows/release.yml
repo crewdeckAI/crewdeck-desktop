@@ -131,10 +131,19 @@ jobs:
           NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
           [ -n "$NDK" ] && [ -d "$NDK" ] || { echo "no Android NDK on this runner"; exit 1; }
           echo "NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          # The platform the project is compiled against (compileSdk) may be newer than what the runner carries. Its
+          # package is named with or without a minor version (android-37.0, android-36): the first name that exists
+          # is installed, and when the runner's tool knows neither, the Android build tool fetches what it needs
+          # itself, which the accepted licences allow.
           SDK="$(grep -oE 'compileSdk = [0-9]+' src/desktop/src-tauri/gen/android/app/build.gradle.kts | grep -oE '[0-9]+')"
           SDKMANAGER="$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -1)"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platforms;android-$SDK" > /dev/null
+          ls "$ANDROID_HOME/platforms"
+          if ! ls -d "$ANDROID_HOME/platforms/android-$SDK"* > /dev/null 2>&1; then
+            "$SDKMANAGER" "platforms;android-$SDK.0" > /dev/null 2>&1 \
+              || "$SDKMANAGER" "platforms;android-$SDK" > /dev/null 2>&1 \
+              || echo "the runner's tool has no platform $SDK: left to the build"
+          fi
           echo "NDK $NDK, platform android-$SDK"
       - run: npm ci --no-audit --no-fund
         working-directory: src/desktop
