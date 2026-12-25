@@ -1,11 +1,13 @@
-# Builds the Crewdeck desktop app for macOS, Windows and Linux and publishes it as a release of this repository,
-# which the app's updater reads.
+# Builds the Crewdeck app for macOS, Windows, Linux and Android and publishes it as a release of this repository,
+# which the computer's app reads to update itself (the Android package is installed by hand, and again for an update).
 # The source is the private repository crewdeckAI/crewdeck (its folder desktop/), fetched in each job with the
 # read-only deploy key SOURCE_DEPLOY_KEY at the tag desktop-v<version>; the version is written into the source before
 # the build (the source keeps 0.0.0). Nothing of the source is kept: a job uploads only what it built. The update
 # bundle of each system is signed with the updater key TAURI_SIGNING_PRIVATE_KEY; its public half is built into the
 # app. Nothing is signed with a system's own certificate yet (a test period): macOS and Windows warn before the first
-# start, and the install page says what to press.
+# start, and the install page says what to press. The Android package is signed with the debug key the build machine
+# makes for itself — a phone installs nothing unsigned —, which is a new key in every run: a phone takes a newer
+# package only after the one before was removed.
 # A tag v<version> here starts it: the source repository's own workflow pushes one after every merge that changes
 # desktop/, and `make desktop-release` there does it by hand. "Run workflow" with a version builds the source tag
 # again; with a source ref and "publish" off it builds that ref and publishes nothing — the files stay with the run
@@ -47,11 +49,18 @@ jobs:
           # them ("not acquired by Runner of type hosted"); the universal app is built on either.
           - name: macos
             os: macos-15-intel
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
           - name: windows
             os: windows-latest
+            targets: ""
           # the oldest Ubuntu GitHub runs: an AppImage starts on systems as old as the one it was built on
           - name: linux
             os: ubuntu-22.04
+            targets: ""
+          # one package for 64-bit and 32-bit ARM phones; the runner has the Android SDK and NDK
+          - name: android
+            os: ubuntu-latest
+            targets: aarch64-linux-android,armv7-linux-androideabi
     runs-on: ${{ matrix.os }}
     steps:
       - name: The version and the source's ref
@@ -84,7 +93,9 @@ jobs:
           node - "$VERSION" <<'JS'
           const fs = require("fs");
           const v = process.argv[2];
-          for (const p of ["src-tauri/tauri.conf.json", "package.json"]) {
+          // tauri.android.conf.json: Android refuses the source's 0.0.0, so the source names a version there too
+          for (const p of ["src-tauri/tauri.conf.json", "src-tauri/tauri.android.conf.json", "package.json"]) {
+            if (!fs.existsSync(p)) continue;
             const c = JSON.parse(fs.readFileSync(p, "utf8"));
             c.version = v;
             fs.writeFileSync(p, JSON.stringify(c, null, 2) + "\n");
@@ -95,10 +106,10 @@ jobs:
           if (s2 === s && !s.includes(`version = "${v}"`)) throw new Error("Cargo.toml has no version line");
           fs.writeFileSync(p, s2);
           JS
-          grep -n '"version"' src-tauri/tauri.conf.json package.json; grep -n '^version' src-tauri/Cargo.toml
+          grep -n '"version"' src-tauri/tauri*.conf.json package.json; grep -n '^version' src-tauri/Cargo.toml
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.name == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.targets }}
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src/desktop/src-tauri
@@ -108,6 +119,23 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev patchelf file
+      - uses: actions/setup-java@v4
+        if: matrix.name == 'android'
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: What an Android build needs (the NDK's place, the platform the project is compiled against)
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          [ -n "$NDK" ] && [ -d "$NDK" ] || { echo "no Android NDK on this runner"; exit 1; }
+          echo "NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          SDK="$(grep -oE 'compileSdk = [0-9]+' src/desktop/src-tauri/gen/android/app/build.gradle.kts | grep -oE '[0-9]+')"
+          SDKMANAGER="$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -1)"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-$SDK" > /dev/null
+          echo "NDK $NDK, platform android-$SDK"
       - run: npm ci --no-audit --no-fund
         working-directory: src/desktop
 
@@ -132,6 +160,10 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+      - name: Build for Android (one package for ARM phones, signed with the build's own debug key)
+        if: matrix.name == 'android'
+        working-directory: src/desktop
+        run: npx tauri android build --apk --target aarch64 armv7
 
       # What a job hands on: the files people download, the update bundle with its signature, and its part of
       # latest.json — the systems this build updates, each with the bundle's address and signature.
@@ -169,7 +201,20 @@ jobs:
           cp "$B/deb/Crewdeck_${VERSION}_amd64.deb" "out/Crewdeck_${VERSION}_amd64.deb"
           echo "UPDATE_FILE=Crewdeck_${VERSION}_amd64.AppImage" >> "$GITHUB_ENV"
           echo "UPDATE_SYSTEMS=linux-x86_64" >> "$GITHUB_ENV"
+      - name: The file of Android
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          B=src/desktop/src-tauri/gen/android/app/build/outputs/apk
+          find "$B" -name '*.apk' -exec ls -la {} +
+          mkdir -p out
+          cp "$B/universal/release/app-universal-release.apk" "out/Crewdeck_${VERSION}_android.apk"
+          # a phone installs nothing unsigned: the build stops here, not on somebody's phone
+          APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | tail -1)"
+          "$APKSIGNER" verify --print-certs "out/Crewdeck_${VERSION}_android.apk" | head -2
+      # the Android package has no part of latest.json: a phone's app does not update itself
       - name: This build's part of latest.json
+        if: matrix.name != 'android'
         run: |
           set -euo pipefail
           node - <<'JS'
@@ -221,6 +266,7 @@ jobs:
             if (!platforms[system]) throw new Error(`no build for ${system}`);
           }
           const v = process.env.VERSION;
+          if (!fs.existsSync(`out/Crewdeck_${v}_android.apk`)) throw new Error("no build for Android");
           const feed = { version: v, notes: `Crewdeck ${v}`, pub_date: new Date().toISOString().replace(/\.\d+Z$/, "Z"), platforms };
           fs.writeFileSync("out/latest.json", JSON.stringify(feed, null, 2) + "\n");
           console.log(JSON.stringify(feed, null, 2));
@@ -231,11 +277,13 @@ jobs:
           tag_name: v${{ env.VERSION }}
           name: Crewdeck ${{ env.VERSION }}
           body: |
-            The Crewdeck desktop app, version ${{ env.VERSION }}.
+            The Crewdeck app, version ${{ env.VERSION }}.
 
             - **macOS** (Apple silicon and Intel): `Crewdeck_${{ env.VERSION }}.dmg`
             - **Windows** (64-bit): `Crewdeck_${{ env.VERSION }}_x64-setup.exe`
             - **Linux** (64-bit): `Crewdeck_${{ env.VERSION }}_amd64.AppImage`, or `Crewdeck_${{ env.VERSION }}_amd64.deb` for Debian and Ubuntu
 
-            The app updates itself from here afterwards (on Linux: the AppImage). How to install, and what to press when the system says it does not know the developer: see the README.
+            - **Android** (phones with an ARM processor, Android 7 and newer): `Crewdeck_${{ env.VERSION }}_android.apk`
+
+            On a computer the app updates itself from here afterwards (on Linux: the AppImage). On Android a newer version is installed by hand, after the one before was removed. How to install, and what to press when the system says it does not know the developer: see the README.
           files: out/*
